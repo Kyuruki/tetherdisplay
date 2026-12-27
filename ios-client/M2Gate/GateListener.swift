@@ -37,7 +37,7 @@ final class GateListener: ObservableObject {
                     }
                 }
             }
-            l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+            l.newConnectionHandler = { [weak self] conn in Task { @MainActor in self?.accept(conn) } }
             l.start(queue: .main)
             listener = l
         } catch {
