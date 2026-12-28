@@ -36,6 +36,18 @@ TEST(Config, OutOfRangePortKeepsDefaultAndMalformedLinesSkipped) {
   EXPECT_EQ(c.fps, 60u);           // empty value ignored -> default
 }
 
+TEST(Config, ValuesAboveUint32MaxClampInsteadOfWrapping) {
+  // 2^32 silently truncates to 0 if cast directly to uint32_t, turning huge values into minimums.
+  auto c = ParseConfig(
+      "fps=4294967296\nmax_bitrate_kbps=4294967296\ntarget_bitrate_kbps=4294967296\n");
+  EXPECT_EQ(c.fps, 240u);
+  EXPECT_EQ(c.max_bitrate_kbps, td::encode::kUsb2VideoCeilingKbps);
+  EXPECT_EQ(c.target_bitrate_kbps, td::encode::kUsb2VideoCeilingKbps);
+
+  auto c2 = ParseConfig("fps=4294967297\n");
+  EXPECT_EQ(c2.fps, 240u);
+}
+
 TEST(Config, UnknownKeysAndCommentsIgnored) {
   auto c = ParseConfig("# a comment\nfuture_key=whatever\nfps=24  # inline comment\n");
   EXPECT_EQ(c.fps, 24u);

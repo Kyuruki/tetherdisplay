@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <mutex>
 #include <thread>
@@ -22,21 +23,30 @@ namespace {
 
 class FakeChannel : public core::IByteChannel {
  public:
+  explicit FakeChannel(int fail_send_after = -1) : fail_send_after_(fail_send_after) {}
   bool SendAll(std::span<const std::uint8_t> d) override {
     std::lock_guard<std::mutex> l(m_);
     if (!open_) return false;
+    if (fail_send_after_ >= 0 && send_calls_ >= fail_send_after_) return false;
+    ++send_calls_;
     sent_.insert(sent_.end(), d.begin(), d.end());
     cv_.notify_all();
     return true;
   }
   std::int64_t Recv(std::span<std::uint8_t> buf) override {
     std::unique_lock<std::mutex> l(m_);
+    in_recv_ = true;
+    cv_.notify_all();
     cv_.wait(l, [&] { return !inbound_.empty() || !open_; });
     if (inbound_.empty()) return 0;  // closed
     const std::size_t n = std::min(buf.size(), inbound_.size());
     std::copy(inbound_.begin(), inbound_.begin() + n, buf.data());
     inbound_.erase(inbound_.begin(), inbound_.begin() + n);
     return static_cast<std::int64_t>(n);
+  }
+  void WaitUntilInRecv() {
+    std::unique_lock<std::mutex> l(m_);
+    cv_.wait(l, [&] { return in_recv_ || !open_; });
   }
   void PushInbound(const std::vector<std::uint8_t>& d) {
     std::lock_guard<std::mutex> l(m_);
@@ -58,11 +68,19 @@ class FakeChannel : public core::IByteChannel {
   std::condition_variable cv_;
   std::vector<std::uint8_t> sent_, inbound_;
   bool open_ = true;
+  bool in_recv_ = false;
+  int fail_send_after_ = -1;
+  int send_calls_ = 0;
 };
 
 class FakeCapture : public capture::ICaptureSource {
  public:
+  explicit FakeCapture(capture::CaptureStatus start_status = capture::CaptureStatus::Ok,
+                       std::function<void()> before_start = {})
+      : start_status_(start_status), before_start_(std::move(before_start)) {}
   capture::CaptureStatus Start(const capture::CaptureTarget&, capture::FrameCallback cb) override {
+    if (before_start_) before_start_();
+    if (start_status_ != capture::CaptureStatus::Ok) return start_status_;
     cb_ = std::move(cb);
     running_ = true;
     th_ = std::thread([this] {
@@ -90,16 +108,21 @@ class FakeCapture : public capture::ICaptureSource {
 
  private:
   capture::FrameCallback cb_;
+  capture::CaptureStatus start_status_;
+  std::function<void()> before_start_;
   std::atomic<bool> running_{false};
   std::thread th_;
 };
 
 class FakeEncoder : public encode::IEncoder {
  public:
-  explicit FakeEncoder(std::chrono::milliseconds latency = std::chrono::milliseconds(0))
-      : latency_(latency) {}
+  explicit FakeEncoder(std::chrono::milliseconds latency = std::chrono::milliseconds(0),
+                       encode::EncodeStatus init_status = encode::EncodeStatus::Ok,
+                       std::function<void()> before_init = {})
+      : latency_(latency), init_status_(init_status), before_init_(std::move(before_init)) {}
   encode::EncodeStatus Initialize(void*, const encode::EncoderConfig&) override {
-    return encode::EncodeStatus::Ok;
+    if (before_init_) before_init_();
+    return init_status_;
   }
   encode::EncodeStatus EncodeFrame(void*, std::uint64_t, bool force_idr,
                                    const encode::PacketCallback& cb) override {
@@ -117,6 +140,8 @@ class FakeEncoder : public encode::IEncoder {
 
  private:
   std::chrono::milliseconds latency_;
+  encode::EncodeStatus init_status_;
+  std::function<void()> before_init_;
 };
 
 // Parse every complete §5 message out of a byte buffer.
@@ -337,4 +362,58 @@ TEST(StreamingSessionVersion, SupportedAndRepeatedHelloKeepStreaming) {
   ASSERT_TRUE(s.WaitForVideo(countVideoFrames(ParseAll(s.ch.Sent())) + 3));
   EXPECT_TRUE(s.StillRunning());
   EXPECT_EQ(countErrors(ParseAll(s.ch.Sent())), 0);
+}
+
+// ---- Startup / runtime error cleanup: Run() must unblock its control thread and return promptly ----
+
+TEST(StreamingSessionErrors, CaptureStartFailureExitsPromptlyAndReturnsFalse) {
+  FakeChannel ch;
+  FakeCapture cap{capture::CaptureStatus::MonitorNotFound, [&] { ch.WaitUntilInRecv(); }};
+  FakeEncoder enc;
+  encode::EncoderConfig cfg;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 60;
+  core::StreamingSession session(cap, enc, ch, cfg, capture::CaptureTarget{L"MISSING"});
+
+  auto done = std::async(std::launch::async, [&] { return session.Run(); });
+  const bool exited = done.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  if (!exited) session.Stop();  // avoid hanging the test runner on failure
+  ASSERT_TRUE(exited) << "Run() hung waiting for the control thread after capture Start() failed";
+  EXPECT_FALSE(done.get());
+}
+
+TEST(StreamingSessionErrors, EncoderInitFailureExitsPromptly) {
+  FakeChannel ch;
+  FakeCapture cap;
+  FakeEncoder enc{std::chrono::milliseconds(0), encode::EncodeStatus::SessionInitFailed,
+                  [&] { ch.WaitUntilInRecv(); }};
+  encode::EncoderConfig cfg;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 60;
+  core::StreamingSession session(cap, enc, ch, cfg, capture::CaptureTarget{L"FAKE"});
+
+  auto done = std::async(std::launch::async, [&] { return session.Run(); });
+  const bool exited = done.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  if (!exited) session.Stop();  // avoid hanging the test runner on failure
+  ASSERT_TRUE(exited) << "Run() hung waiting for the control thread after encoder Initialize() failed";
+}
+
+TEST(StreamingSessionErrors, SendFailureUnblocksControlLoopAndExitsPromptly) {
+  // Let HELLO and WELCOME succeed so the control thread is running, then fail the first VIDEO_FRAME
+  // write while Recv() stays open/blocked (e.g. write-side error on a half-open connection).
+  FakeChannel ch{/*fail_send_after=*/2};
+  FakeCapture cap;
+  FakeEncoder enc;
+  encode::EncoderConfig cfg;
+  cfg.width = 1280;
+  cfg.height = 720;
+  cfg.fps = 60;
+  core::StreamingSession session(cap, enc, ch, cfg, capture::CaptureTarget{L"FAKE"});
+
+  auto done = std::async(std::launch::async, [&] { return session.Run(); });
+  const bool exited = done.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+  if (!exited) session.Stop();  // avoid hanging the test runner on failure
+  ASSERT_TRUE(exited) << "Run() hung waiting for the control thread after SendAll() failed";
 }

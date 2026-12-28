@@ -49,13 +49,15 @@ sock_t DialTcp(const std::string& host, std::uint16_t port) {
   return s;
 }
 
-bool WaitReadable(sock_t s, int timeout_ms) {
-  if (timeout_ms < 0) return true;
+MuxStatus WaitReadable(sock_t s, int timeout_ms) {
+  if (timeout_ms < 0) return MuxStatus::Ok;
   fd_set rs;
   FD_ZERO(&rs);
   FD_SET(s, &rs);
   timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-  return select(static_cast<int>(s) + 1, &rs, nullptr, nullptr, &tv) > 0;
+  const int r = select(static_cast<int>(s) + 1, &rs, nullptr, nullptr, &tv);
+  if (r > 0) return MuxStatus::Ok;
+  return (r == 0) ? MuxStatus::Timeout : MuxStatus::RecvFailed;
 }
 
 bool SendAllRaw(sock_t s, const std::uint8_t* data, std::size_t n) {
@@ -69,15 +71,15 @@ bool SendAllRaw(sock_t s, const std::uint8_t* data, std::size_t n) {
   return true;
 }
 
-bool RecvExact(sock_t s, std::uint8_t* buf, std::size_t n, int timeout_ms) {
+MuxStatus RecvExact(sock_t s, std::uint8_t* buf, std::size_t n, int timeout_ms) {
   std::size_t got = 0;
   while (got < n) {
-    if (!WaitReadable(s, timeout_ms)) return false;
+    if (auto st = WaitReadable(s, timeout_ms); st != MuxStatus::Ok) return st;
     const auto r = recv(s, reinterpret_cast<char*>(buf + got), static_cast<int>(n - got), 0);
-    if (r <= 0) return false;
+    if (r <= 0) return MuxStatus::RecvFailed;
     got += static_cast<std::size_t>(r);
   }
-  return true;
+  return MuxStatus::Ok;
 }
 
 bool SendPacket(sock_t s, std::uint32_t tag, const std::string& plist) {
@@ -87,14 +89,14 @@ bool SendPacket(sock_t s, std::uint32_t tag, const std::string& plist) {
   return SendAllRaw(s, pkt.data(), pkt.size());
 }
 
-bool RecvPacket(sock_t s, int timeout_ms, std::string& plist_out) {
+MuxStatus RecvPacket(sock_t s, int timeout_ms, std::string& plist_out) {
   std::uint8_t hb[kHeaderSize];
-  if (!RecvExact(s, hb, kHeaderSize, timeout_ms)) return false;
+  if (auto st = RecvExact(s, hb, kHeaderSize, timeout_ms); st != MuxStatus::Ok) return st;
   auto h = DecodeHeader(hb);
-  if (!h) return false;
+  if (!h) return MuxStatus::Protocol;
   const std::size_t plen = h->length - kHeaderSize;
   plist_out.resize(plen);
-  if (plen == 0) return true;
+  if (plen == 0) return MuxStatus::Ok;
   return RecvExact(s, reinterpret_cast<std::uint8_t*>(plist_out.data()), plen, timeout_ms);
 }
 
@@ -168,7 +170,10 @@ MuxStatus UsbmuxClient::WaitForDevice(int timeout_ms, AttachedDevice& out) {
 
   for (int i = 0; i < 64; ++i) {  // skip Detached/other events; bounded so we can't loop forever
     std::string plist;
-    if (!RecvPacket(s, timeout_ms, plist)) { close_sock(s); return MuxStatus::Timeout; }
+    if (auto st = RecvPacket(s, timeout_ms, plist); st != MuxStatus::Ok) {
+      close_sock(s);
+      return st;
+    }
     if (auto dev = ParseAttached(plist)) {
       out = *dev;
       close_sock(s);  // we only need the DeviceID for M2; a real session keeps this open for events
@@ -187,7 +192,10 @@ MuxStatus UsbmuxClient::Connect(int device_id, std::uint16_t device_port, Tunnel
     return MuxStatus::SendFailed;
   }
   std::string plist;
-  if (!RecvPacket(s, /*timeout_ms=*/5000, plist)) { close_sock(s); return MuxStatus::RecvFailed; }
+  if (auto st = RecvPacket(s, /*timeout_ms=*/5000, plist); st != MuxStatus::Ok) {
+    close_sock(s);
+    return st;
+  }
   auto number = ParseResultNumber(plist);
   if (!number) { close_sock(s); return MuxStatus::Protocol; }
   if (*number != kResultOk) { close_sock(s); return MapResult(*number); }
