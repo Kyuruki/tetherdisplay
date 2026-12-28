@@ -39,6 +39,9 @@ class StreamingSession {
   void OnFrame(const capture::CapturedFrame& f);
   void ControlLoop();
   void Send(const proto::Message& msg);
+  // Sends ERROR as the session's last message and ends the session, after a short wait for the peer to
+  // read it. Control thread only.
+  void SendErrorAndStop(std::uint16_t code, const char* reason);
 
   capture::ICaptureSource& capture_;
   encode::IEncoder& encoder_;
