@@ -3,6 +3,8 @@
 
 #include "td/usbmux/usbmux_protocol.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -168,18 +170,27 @@ MuxStatus UsbmuxClient::WaitForDevice(int timeout_ms, AttachedDevice& out) {
   if (s == kBad) return MuxStatus::ConnectFailed;
   if (!SendPacket(s, /*tag=*/1, BuildListenPlist())) { close_sock(s); return MuxStatus::SendFailed; }
 
-  for (int i = 0; i < 64; ++i) {  // skip Detached/other events; bounded so we can't loop forever
+  // Skip Network/Detached/other events. One deadline covers them all, so a chatty service can't hold us.
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+  int left_ms = timeout_ms;
+  do {
     std::string plist;
-    if (auto st = RecvPacket(s, timeout_ms, plist); st != MuxStatus::Ok) {
+    if (auto st = RecvPacket(s, left_ms, plist); st != MuxStatus::Ok) {
       close_sock(s);
       return st;
     }
-    if (auto dev = ParseAttached(plist)) {
+    // The service also lists devices it reaches over Wi-Fi sync; the stream must only use the cable.
+    if (auto dev = ParseAttached(plist); dev && dev->connection_type != "Network") {
       out = *dev;
       close_sock(s);  // we only need the DeviceID for M2; a real session keeps this open for events
       return MuxStatus::Ok;
     }
-  }
+    if (timeout_ms >= 0) {
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+      left_ms = static_cast<int>(std::max<std::int64_t>(left, 0));
+    }
+  } while (left_ms != 0);
   close_sock(s);
   return MuxStatus::Timeout;
 }

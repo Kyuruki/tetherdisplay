@@ -60,6 +60,18 @@ TEST(Config, CodecParsing) {
   EXPECT_TRUE(ParseConfig("codec=anything-else").use_hevc);  // default to HEVC
 }
 
+TEST(Config, CodecIgnoresCase) {
+  EXPECT_FALSE(ParseConfig("codec=H264").use_hevc);
+  EXPECT_TRUE(ParseConfig("codec=HEVC").use_hevc);
+}
+
+TEST(Config, Utf8ByteOrderMarkDoesNotHideFirstSetting) {
+  // Notepad ("UTF-8 with BOM") and Windows PowerShell 5.1 put these three bytes at the start of the file.
+  auto c = ParseConfig("\xEF\xBB\xBF" "device_port=4000\nfps=30\n");
+  EXPECT_EQ(c.device_port, 4000);
+  EXPECT_EQ(c.fps, 30u);
+}
+
 TEST(Config, MissingFileReturnsNullopt) {
   EXPECT_FALSE(LoadConfig("/tmp/td-nonexistent-config-xyz.conf").has_value());
 }

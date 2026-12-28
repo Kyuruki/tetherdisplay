@@ -101,6 +101,16 @@ void SendPkt(test_sock_t fd, std::uint32_t tag, const std::string& plist) {
   SendAllBytes(fd, pkt.data(), pkt.size());
 }
 
+std::string AttachedPlist(int device_id, const std::string& connection_type) {
+  return "<plist version=\"1.0\"><dict>"
+         "<key>MessageType</key><string>Attached</string>"
+         "<key>DeviceID</key><integer>" + std::to_string(device_id) + "</integer>"
+         "<key>Properties</key><dict>"
+         "<key>ConnectionType</key><string>" + connection_type + "</string>"
+         "<key>SerialNumber</key><string>MOCKUDID123</string>"
+         "</dict></dict></plist>";
+}
+
 test_sock_t AcceptWithStop(test_sock_t lfd, const std::atomic<bool>& stop) {
   while (!stop.load()) {
     fd_set rs;
@@ -261,6 +271,72 @@ TEST(UsbmuxClientMock, FullListenConnectTunnelFlow) {
   // right DeviceID and the big-endian PortNumber (2345 -> htons -> 10505).
   EXPECT_NE(mock.last_connect().find("<key>DeviceID</key><integer>7</integer>"), std::string::npos);
   EXPECT_NE(mock.last_connect().find("<key>PortNumber</key><integer>10505</integer>"), std::string::npos);
+}
+
+// Apple's service also lists an iPad it can reach over Wi-Fi sync, as a second Attached event with its own
+// DeviceID. Picking that one would send the stream over the network instead of the cable.
+TEST(UsbmuxClientMock, WaitForDeviceSkipsNetworkDeviceAndPicksUsb) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    SendPkt(c, 1, AttachedPlist(3, "Network"));
+    SendPkt(c, 1, AttachedPlist(4, "USB"));
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  ASSERT_EQ(client.WaitForDevice(2000, dev), MuxStatus::Ok);
+  EXPECT_EQ(dev.device_id, 4);
+  EXPECT_EQ(dev.connection_type, "USB");
+}
+
+TEST(UsbmuxClientMock, WaitForDeviceTimesOutWhenOnlyNetworkDeviceAttached) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    SendPkt(c, 1, AttachedPlist(3, "Network"));
+    char b;
+    recv(c, &b, 1, 0);  // hold the connection open until the client gives up
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  EXPECT_EQ(client.WaitForDevice(200, dev), MuxStatus::Timeout);
+}
+
+TEST(UsbmuxClientMock, WaitForDeviceFindsUsbDeviceAfterManyNetworkEvents) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    for (int i = 0; i < 64; ++i) SendPkt(c, 1, AttachedPlist(3, "Network"));
+    SendPkt(c, 1, AttachedPlist(4, "USB"));
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  ASSERT_EQ(client.WaitForDevice(2000, dev), MuxStatus::Ok);
+  EXPECT_EQ(dev.device_id, 4);
+}
+
+// Skipped events must not restart the clock: 15 of them, 100 ms apart, outlast a 400 ms limit.
+TEST(UsbmuxClientMock, WaitForDeviceTimeLimitCoversSkippedEvents) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    for (int i = 0; i < 15; ++i) {
+      fd_set rs;
+      FD_ZERO(&rs);
+      FD_SET(c, &rs);
+      timeval tv{0, 100000};
+      if (select(static_cast<int>(c) + 1, &rs, nullptr, nullptr, &tv) != 0) return;  // client gave up
+      SendPkt(c, 1, AttachedPlist(3, "Network"));
+    }
+    SendPkt(c, 1, AttachedPlist(4, "USB"));
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  EXPECT_EQ(client.WaitForDevice(400, dev), MuxStatus::Timeout);
 }
 
 TEST(UsbmuxClientMock, WaitForDeviceReportsRecvFailedOnDisconnect) {

@@ -14,6 +14,7 @@
 #include "td/crypto/identity_store.hpp"
 #include "td/crypto/secure_byte_channel.hpp"
 #include "td/encode/encoder.hpp"
+#include "td/usbmux/cli_args.hpp"
 #include "td/usbmux/usbmux_client.hpp"
 #include "td/vdisplay/virtual_display.hpp"
 
@@ -22,7 +23,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <thread>
 
 namespace {
@@ -39,7 +39,12 @@ BOOL WINAPI CtrlHandler(DWORD type) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::uint16_t device_port = (argc >= 2) ? static_cast<std::uint16_t>(std::atoi(argv[1])) : 2345;
+  const auto port_arg = (argc >= 2) ? td::usbmux::ParsePortArg(argv[1]) : std::uint16_t{2345};
+  if (!port_arg) {
+    std::fprintf(stderr, "usage: td_stream [device_port 1-65535]\n");
+    return 64;
+  }
+  const std::uint16_t device_port = *port_arg;
   if (!td::crypto::InitCrypto()) { std::fprintf(stderr, "crypto init failed\n"); return 1; }
 
   auto display = td::vdisplay::MakeParsecVirtualDisplay();

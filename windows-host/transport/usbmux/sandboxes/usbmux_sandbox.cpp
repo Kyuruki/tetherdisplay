@@ -6,11 +6,11 @@
 //
 // Runs on Windows against the real service; also runs on Linux/WSL if pointed at a mock (the unit test
 // already exercises that path). The agent cannot run the live device path.
+#include "td/usbmux/cli_args.hpp"
 #include "td/usbmux/usbmux_client.hpp"
 
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 using namespace td::usbmux;
@@ -27,8 +27,14 @@ std::uint32_t fnv1a(std::uint32_t h, const std::uint8_t* p, std::size_t n) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::uint16_t device_port = (argc >= 2) ? static_cast<std::uint16_t>(std::atoi(argv[1])) : 2345;
-  const int kilobytes = (argc >= 3) ? std::atoi(argv[2]) : 64;
+  const auto port_arg = (argc >= 2) ? ParsePortArg(argv[1]) : std::uint16_t{2345};
+  const auto kb_arg = (argc >= 3) ? ParsePositiveArg(argv[2], INT32_MAX) : 64u;
+  if (!port_arg || !kb_arg) {
+    std::fprintf(stderr, "usage: td_usbmux_sandbox [device_port 1-65535] [kilobytes, at least 1]\n");
+    return 64;
+  }
+  const std::uint16_t device_port = *port_arg;
+  const int kilobytes = static_cast<int>(*kb_arg);
 
   UsbmuxClient client;  // 127.0.0.1:27015 (Apple Mobile Device Service)
   std::printf("Waiting for an attached device...\n");

@@ -23,3 +23,11 @@ gtest_discover_tests(usbmux_test)
 # Host gate sandbox: streams bytes to the iPad over a usbmux tunnel.
 add_executable(td_usbmux_sandbox sandboxes/usbmux_sandbox.cpp)
 target_link_libraries(td_usbmux_sandbox PRIVATE td_usbmux)
+
+# Bad arguments must be refused up front, before the sandbox contacts any service or device.
+foreach(bad_args "abc" "70000" "0" "2345 abc" "2345 -5")
+  string(REPLACE " " ";" bad_argv "${bad_args}")
+  add_test(NAME "UsbmuxSandboxArgs.Rejects ${bad_args}" COMMAND ${CMAKE_COMMAND}
+    "-DPROGRAM=$<TARGET_FILE:td_usbmux_sandbox>" "-DARGS=${bad_argv}" -DCODE=64
+    "-DTEXT=usage: td_usbmux_sandbox" -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/expect_exit_code.cmake")
+endforeach()
