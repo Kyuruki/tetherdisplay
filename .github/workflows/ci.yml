@@ -1,0 +1,84 @@
+# Build and test checks only. No secrets, releases, artifacts, deployment or hardware access.
+# What each job covers, and what it leaves out, is listed in README.md under "Continuous integration".
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  protocol-linux:
+    name: Protocol tests and loopback (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: windows-host/transport/protocol
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Makefile compiles GoogleTest from /usr/src/googletest, which this package provides.
+      - name: Install GoogleTest sources
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends googletest
+      - name: Protocol unit and golden-vector tests
+        run: make test
+      - name: In-process loopback
+        run: make loopback
+
+  windows-host:
+    name: Windows Debug build and CTest (no NVENC, no libsodium)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Debug --parallel
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+
+  ios-typecheck:
+    name: Swift type-check against the iOS SDK (partial)
+    runs-on: macos-26
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ios-client
+    env:
+      SWIFT_TARGET: arm64-apple-ios16.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      # XCTest lives in the platform directory, outside the SDK itself.
+      - name: Wire protocol and its XCTest source (type-check only, tests are not run)
+        run: |
+          platform="$(xcrun --sdk iphoneos --show-sdk-platform-path)"
+          xcrun --sdk iphoneos swiftc -typecheck -swift-version 5 -target "$SWIFT_TARGET" \
+            -F "$platform/Developer/Library/Frameworks" -I "$platform/Developer/usr/lib" \
+            Transport/WireProtocol.swift Tests/WireProtocolTests.swift
+      - name: Decoder and Metal view
+        run: |
+          xcrun --sdk iphoneos swiftc -typecheck -swift-version 5 -target "$SWIFT_TARGET" \
+            Decode/HEVCDecoder.swift Render/MetalVideoView.swift
+      # The gate is a separate app, so it is checked as its own module.
+      - name: M2 gate app
+        run: |
+          xcrun --sdk iphoneos swiftc -typecheck -swift-version 5 -target "$SWIFT_TARGET" \
+            M2Gate/GateListener.swift
