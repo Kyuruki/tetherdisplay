@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <cstring>
 #include <vector>
 
@@ -16,6 +17,9 @@ using sock_t = SOCKET;
 namespace {
 constexpr sock_t kBad = INVALID_SOCKET;
 int close_sock(sock_t s) { return closesocket(s); }
+void set_nonblocking(sock_t s) { u_long on = 1; ioctlsocket(s, FIONBIO, &on); }
+bool would_block() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+constexpr int kSendFlags = 0;
 struct WsaInit {
   WsaInit() { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); }
   ~WsaInit() { WSACleanup(); }
@@ -24,6 +28,7 @@ WsaInit g_wsa;  // process-wide Winsock init
 }  // namespace
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -32,6 +37,13 @@ using sock_t = int;
 namespace {
 constexpr sock_t kBad = -1;
 int close_sock(sock_t s) { return ::close(s); }
+void set_nonblocking(sock_t s) { ::fcntl(s, F_SETFL, ::fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
+bool would_block() { return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR; }
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;  // a peer that hung up is a failed send, not a SIGPIPE
+#else
+constexpr int kSendFlags = 0;
+#endif
 }  // namespace
 #endif
 
@@ -127,18 +139,24 @@ const char* to_string(MuxStatus s) {
   return "Unknown";
 }
 
+Tunnel::Tunnel(std::int64_t sock) : sock_(sock) {
+  if (sock_ >= 0) set_nonblocking(as_sock(sock_));
+}
+
 Tunnel::~Tunnel() { Close(); }
 
 Tunnel& Tunnel::operator=(Tunnel&& o) noexcept {
   if (this != &o) {
     Close();
     sock_ = o.sock_;
+    shut_down_ = o.shut_down_.load();
     o.sock_ = -1;
   }
   return *this;
 }
 
 void Tunnel::Shutdown() {
+  shut_down_ = true;  // Winsock's shutdown() leaves a blocked send() or recv() waiting; WaitReady sees this
   if (sock_ >= 0) {
 #if defined(_WIN32)
     ::shutdown(as_sock(sock_), SD_BOTH);
@@ -157,12 +175,41 @@ void Tunnel::Close() {
 
 bool Tunnel::SendAll(std::span<const std::uint8_t> data) {
   if (!valid()) return false;
-  return SendAllRaw(as_sock(sock_), data.data(), data.size());
+  std::size_t sent = 0;
+  while (sent < data.size()) {
+    if (shut_down_) return false;
+    const auto r = send(as_sock(sock_), reinterpret_cast<const char*>(data.data() + sent),
+                        static_cast<int>(data.size() - sent), kSendFlags);
+    if (r > 0) {
+      sent += static_cast<std::size_t>(r);
+    } else if (!would_block() || !WaitReady(/*to_send=*/true)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 std::int64_t Tunnel::Recv(std::span<std::uint8_t> buf) {
   if (!valid()) return -1;
-  return recv(as_sock(sock_), reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+  while (!shut_down_) {
+    const auto r = recv(as_sock(sock_), reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
+    if (r >= 0) return r;
+    if (!would_block() || !WaitReady(/*to_send=*/false)) return -1;
+  }
+  return -1;
+}
+
+bool Tunnel::WaitReady(bool to_send) const {
+  while (!shut_down_) {
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(as_sock(sock_), &fds);
+    timeval tv{0, 50000};  // returns as soon as the socket is ready; this only bounds a Shutdown()
+    const int r = select(static_cast<int>(sock_) + 1, to_send ? nullptr : &fds, to_send ? &fds : nullptr,
+                         nullptr, &tv);
+    if (r != 0) return r > 0 || would_block();  // the transfer itself reports what is wrong
+  }
+  return false;
 }
 
 MuxStatus UsbmuxClient::WaitForDevice(int timeout_ms, AttachedDevice& out) {
@@ -185,6 +232,13 @@ MuxStatus UsbmuxClient::WaitForDevice(int timeout_ms, AttachedDevice& out) {
       out = *dev;
       close_sock(s);  // we only need the DeviceID for M2; a real session keeps this open for events
       return MuxStatus::Ok;
+    }
+    // The answer to Listen itself. After a refusal no event will ever come, so waiting is pointless.
+    if (ParseMessageType(plist) == "Result") {
+      if (auto number = ParseResultNumber(plist); number && *number != kResultOk) {
+        close_sock(s);
+        return MapResult(*number);
+      }
     }
     if (timeout_ms >= 0) {
       const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();

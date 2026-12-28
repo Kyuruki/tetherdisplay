@@ -73,6 +73,38 @@ class FakeChannel : public core::IByteChannel {
   int send_calls_ = 0;
 };
 
+// A peer that stops reading: once HELLO and WELCOME are out, SendAll blocks until Close().
+class StalledChannel : public FakeChannel {
+ public:
+  explicit StalledChannel(int sends_before_stall = 2) : sends_before_stall_(sends_before_stall) {}
+  bool SendAll(std::span<const std::uint8_t> d) override {
+    std::unique_lock<std::mutex> l(stall_m_);
+    if (calls_++ < sends_before_stall_) return FakeChannel::SendAll(d);
+    stall_cv_.notify_all();
+    stall_cv_.wait(l, [&] { return closed_; });
+    return false;
+  }
+  void Close() override {
+    {
+      std::lock_guard<std::mutex> l(stall_m_);
+      closed_ = true;
+      stall_cv_.notify_all();
+    }
+    FakeChannel::Close();
+  }
+  bool WaitUntilStalled() {
+    std::unique_lock<std::mutex> l(stall_m_);
+    return stall_cv_.wait_for(l, std::chrono::seconds(3), [&] { return calls_ > sends_before_stall_; });
+  }
+
+ private:
+  const int sends_before_stall_;
+  std::mutex stall_m_;
+  std::condition_variable stall_cv_;
+  int calls_ = 0;
+  bool closed_ = false;
+};
+
 class FakeCapture : public capture::ICaptureSource {
  public:
   explicit FakeCapture(capture::CaptureStatus start_status = capture::CaptureStatus::Ok,
@@ -127,6 +159,10 @@ class FakeEncoder : public encode::IEncoder {
   encode::EncodeStatus EncodeFrame(void*, std::uint64_t, bool force_idr,
                                    const encode::PacketCallback& cb) override {
     if (latency_.count() > 0) std::this_thread::sleep_for(latency_);
+    if (failures_ > 0) {
+      --failures_;
+      return failure_status_;
+    }
     const std::uint8_t fake[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     encode::EncodedPacket p;
     p.data = fake;
@@ -137,8 +173,15 @@ class FakeEncoder : public encode::IEncoder {
   }
   encode::EncodeStatus Flush(const encode::PacketCallback&) override { return encode::EncodeStatus::Ok; }
   void Shutdown() override {}
+  // The next n frames produce no packet and return `status`; the real encoder can lose one and say Ok.
+  void FailNextFrames(int n, encode::EncodeStatus status = encode::EncodeStatus::EncodeFailed) {
+    failure_status_ = status;
+    failures_ = n;
+  }
 
  private:
+  std::atomic<int> failures_{0};
+  encode::EncodeStatus failure_status_ = encode::EncodeStatus::EncodeFailed;
   std::chrono::milliseconds latency_;
   encode::EncodeStatus init_status_;
   std::function<void()> before_init_;
@@ -280,10 +323,10 @@ TEST(StreamingSession, LiveLoopStreamsAndHandlesControl) {
   }
 
   // PING -> PONG echoing the token.
-  ch.PushInbound(proto::encode(proto::Ping{0x1234}));
+  ch.PushInbound(proto::encode(proto::Ping{0x123456789ABCull}));
   ASSERT_TRUE(WaitFor(ch, [](const auto& msgs) {
     for (auto& m : msgs)
-      if (auto* p = std::get_if<proto::Pong>(&m)) if (p->token == 0x1234) return true;
+      if (auto* p = std::get_if<proto::Pong>(&m)) if (p->token == 0x123456789ABCull) return true;
     return false;
   }));
 
@@ -416,4 +459,72 @@ TEST(StreamingSessionErrors, SendFailureUnblocksControlLoopAndExitsPromptly) {
   const bool exited = done.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
   if (!exited) session.Stop();  // avoid hanging the test runner on failure
   ASSERT_TRUE(exited) << "Run() hung waiting for the control thread after SendAll() failed";
+}
+
+// The peer ends the session while a frame is stuck in SendAll. capture Stop() waits for that frame, so
+// the session has to close the channel itself, or the host never gets back to waiting for the iPad.
+TEST(StreamingSessionErrors, PeerEndingSessionReleasesAStalledSend) {
+  const std::vector<std::uint8_t> corrupt(8, 0xFF);
+  auto after_pings = proto::encode(proto::Ping{1});  // answering must not wait for the stalled frame
+  for (const auto& m : {proto::encode(proto::Ping{2}), proto::encode(proto::Disconnect{0, ""})})
+    after_pings.insert(after_pings.end(), m.begin(), m.end());
+  int n = 0;
+  for (const auto& last :
+       {proto::encode(proto::Disconnect{0, ""}), corrupt, ClientHello(2), after_pings}) {
+    SCOPED_TRACE(n++);
+    StalledChannel ch;
+    FakeCapture cap;
+    FakeEncoder enc;
+    encode::EncoderConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    core::StreamingSession session(cap, enc, ch, cfg, capture::CaptureTarget{L"FAKE"});
+
+    auto done = std::async(std::launch::async, [&] { return session.Run(); });
+    EXPECT_TRUE(ch.WaitUntilStalled());
+    ch.PushInbound(last);
+    const bool exited = done.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+    if (!exited) session.Stop();  // avoid hanging the test runner on failure
+    EXPECT_TRUE(exited) << "Run() hung on the stalled send after the peer ended the session";
+  }
+}
+
+// The final ERROR itself can be what gets stuck. Nobody else would close the channel then.
+TEST(StreamingSessionErrors, StalledFinalErrorDoesNotHoldTheSession) {
+  StalledChannel ch{/*sends_before_stall=*/2};
+  FakeCapture cap;
+  FakeEncoder enc{std::chrono::milliseconds(300)};  // ERROR gets to the channel before the first frame
+  core::StreamingSession session(cap, enc, ch, encode::EncoderConfig{}, capture::CaptureTarget{L"FAKE"});
+  ch.PushInbound(ClientHello(2));
+
+  auto done = std::async(std::launch::async, [&] { return session.Run(); });
+  const bool exited = done.wait_for(std::chrono::seconds(4)) == std::future_status::ready;
+  if (!exited) session.Stop();  // avoid hanging the test runner on failure
+  EXPECT_TRUE(exited) << "Run() hung on an ERROR the peer never read";
+}
+
+TEST(StreamingSessionErrors, KeyframeIsStillOwedAfterAFailedEncode) {
+  for (const auto status : {encode::EncodeStatus::EncodeFailed, encode::EncodeStatus::Ok}) {
+    SCOPED_TRACE(encode::to_string(status));
+    FakeChannel ch;
+    FakeCapture cap;
+    FakeEncoder enc;
+    enc.FailNextFrames(1, status);  // the frame that should have been the opening IDR
+    encode::EncoderConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    core::StreamingSession session(cap, enc, ch, cfg, capture::CaptureTarget{L"FAKE"});
+
+    auto done = std::async(std::launch::async, [&] { return session.Run(); });
+    const bool streamed = WaitFor(ch, [](const auto& msgs) { return countVideoFrames(msgs) >= 1; });
+    session.Stop();
+    done.get();
+    ASSERT_TRUE(streamed);
+    for (auto& m : ParseAll(ch.Sent())) {
+      if (auto* vf = std::get_if<proto::VideoFrame>(&m)) {
+        EXPECT_EQ(vf->frame_type, proto::kFrameIDR) << "the iPad cannot decode a stream that opens on a delta";
+        break;
+      }
+    }
+  }
 }

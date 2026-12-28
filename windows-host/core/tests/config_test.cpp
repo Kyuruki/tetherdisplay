@@ -3,7 +3,27 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <string_view>
+
 using namespace td::core;
+
+namespace {
+// The bytes an editor writes when it saves `text` as UTF-16 with a byte order mark.
+std::string Utf16File(std::u16string_view text, bool big_endian) {
+  std::string out;
+  auto put = [&](char16_t u) {
+    const char lo = static_cast<char>(u & 0xFF), hi = static_cast<char>(u >> 8);
+    out += big_endian ? hi : lo;
+    out += big_endian ? lo : hi;
+  };
+  put(0xFEFF);
+  for (char16_t u : text) put(u);
+  return out;
+}
+}  // namespace
 
 TEST(Config, RoundTrips) {
   Config c;
@@ -70,6 +90,34 @@ TEST(Config, Utf8ByteOrderMarkDoesNotHideFirstSetting) {
   auto c = ParseConfig("\xEF\xBB\xBF" "device_port=4000\nfps=30\n");
   EXPECT_EQ(c.device_port, 4000);
   EXPECT_EQ(c.fps, 30u);
+}
+
+TEST(Config, Utf16FilesAreRead) {
+  // Notepad's "UTF-16 LE" / "UTF-16 BE" (once "Unicode"), and `>` in Windows PowerShell 5.1.
+  for (bool big_endian : {false, true}) {
+    SCOPED_TRACE(big_endian);
+    auto c = ParseConfig(Utf16File(u"device_port=4000\r\ncodec=h264\r\nfps=30\r\n", big_endian));
+    EXPECT_EQ(c.device_port, 4000);
+    EXPECT_FALSE(c.use_hevc);
+    EXPECT_EQ(c.fps, 30u);
+  }
+}
+
+TEST(Config, Utf16NonAsciiCharactersDoNotTurnIntoSyntax) {
+  // U+0A23 holds the bytes of '#' and a newline, U+013D the byte of '='. Neither is one of those.
+  auto c = ParseConfig(Utf16File(u"# \u0A23fps=24\nfps\u013D25\nfps=3\u0130\ndevice_port=4000", false));
+  EXPECT_EQ(c.fps, 60u);
+  EXPECT_EQ(c.device_port, 4000);
+}
+
+TEST(Config, Utf16FileOnDiskIsReadToTheEnd) {
+  // U+041A (a Cyrillic letter) holds the byte 0x1A, which ends a file opened in Windows text mode.
+  const std::string path = testing::TempDir() + "td_config_utf16_test.txt";
+  std::ofstream(path, std::ios::binary) << Utf16File(u"# \u041A\r\nfps=30\r\n", false);
+  const auto c = LoadConfig(path);
+  std::remove(path.c_str());
+  ASSERT_TRUE(c.has_value());
+  EXPECT_EQ(c->fps, 30u);
 }
 
 TEST(Config, MissingFileReturnsNullopt) {

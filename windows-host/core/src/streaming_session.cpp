@@ -8,7 +8,8 @@
 
 namespace td::core {
 
-// How long a rejected peer gets to read the final ERROR before Run() returns.
+// How long a PONG or the final ERROR may wait for a frame in flight, and how long the peer gets to read
+// that ERROR.
 constexpr auto kFinalErrorGrace = std::chrono::milliseconds(500);
 
 proto::VideoFrame BuildVideoFrame(encode::Codec codec, bool is_keyframe, std::uint64_t pts_100ns,
@@ -24,21 +25,30 @@ proto::VideoFrame BuildVideoFrame(encode::Codec codec, bool is_keyframe, std::ui
 }
 
 void StreamingSession::Send(const proto::Message& msg) {
-  auto bytes = proto::encode(msg);
-  bool should_close = false;
-  {
-    std::lock_guard<std::mutex> lock(send_mutex_);
-    if (!running_) return;  // stopped while waiting for the lock: nothing may follow a final ERROR
-    if (!channel_.SendAll(bytes)) should_close = running_.exchange(false);
-  }
+  const auto bytes = proto::encode(msg);
+  SendLocked(std::unique_lock<std::timed_mutex>(send_mutex_), bytes);
+}
+
+void StreamingSession::SendPong(std::uint64_t token) {
+  // The control thread must get back to reading: the next message may be the one that ends the session.
+  std::unique_lock<std::timed_mutex> lock(send_mutex_, kFinalErrorGrace);
+  if (lock.owns_lock()) SendLocked(std::move(lock), proto::encode(proto::Pong{token}));
+}
+
+void StreamingSession::SendLocked(std::unique_lock<std::timed_mutex> lock,
+                                  const std::vector<std::uint8_t>& bytes) {
+  if (!running_) return;  // stopped while waiting for the lock: nothing may follow a final ERROR
+  const bool should_close = !channel_.SendAll(bytes) && running_.exchange(false);
+  lock.unlock();
   if (should_close) channel_.Close();
 }
 
 void StreamingSession::SendErrorAndStop(std::uint16_t code, const char* reason) {
   auto bytes = proto::encode(proto::ErrorMsg{code, reason});
   {
-    std::lock_guard<std::mutex> lock(send_mutex_);
+    std::unique_lock<std::timed_mutex> lock(send_mutex_, kFinalErrorGrace);
     running_ = false;
+    if (!lock.owns_lock()) return;  // a peer that stopped reading would not see the ERROR either
     if (!channel_.SendAll(bytes)) return;
   }
   // The owner closes the channel once Run() returns, and Run() joins this thread. Closing a TCP socket
@@ -60,12 +70,15 @@ void StreamingSession::OnFrame(const capture::CapturedFrame& f) {
   }
 
   const bool idr = force_idr_.exchange(false);
+  bool got_packet = false;
   encoder_.EncodeFrame(f.encoder_texture, f.timestamp_100ns, idr,
-                       [this, &f](const encode::EncodedPacket& p) {
+                       [this, &f, &got_packet](const encode::EncodedPacket& p) {
+                         got_packet = true;
                          auto vf = BuildVideoFrame(config_.codec, p.is_keyframe, f.timestamp_100ns,
                                                    seq_.fetch_add(1), p.data, p.size);
                          Send(vf);
                        });
+  if (idr && !got_packet) force_idr_ = true;  // the keyframe is still owed
 }
 
 void StreamingSession::ControlLoop() {
@@ -94,16 +107,20 @@ void StreamingSession::ControlLoop() {
       }
       const ControlActions act = HandleControlMessage(*msg);
       if (act.force_idr) force_idr_ = true;
-      if (act.send_pong) Send(proto::Pong{act.pong_token});
+      if (act.send_pong) SendPong(act.pong_token);
       if (act.disconnect) { running_ = false; break; }
       // act.format_change / act.have_client_caps are captured by the control plane but intentionally
       // not acted on in M4: mid-session renegotiation + capability-driven adaptation are M5.
     }
   }
+  // The session is over. A frame may still be stuck in SendAll, and capture Stop() waits for it.
+  channel_.Close();
+  control_done_ = true;
 }
 
 bool StreamingSession::Run() {
   running_ = true;
+  control_done_ = false;
 
   // Announce the host's capabilities + the negotiated format.
   Send(proto::Hello{proto::kProtocolVersion, proto::kMaskHEVC | proto::kMaskH264,
@@ -127,6 +144,13 @@ bool StreamingSession::Run() {
   }
 
   while (running_) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  // The control thread may still be sending the final ERROR. Give it its time, but no longer: if the peer
+  // reads nothing, only closing the channel lets that thread and the capture thread go.
+  const auto deadline = std::chrono::steady_clock::now() + 3 * kFinalErrorGrace;
+  while (!control_done_ && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  channel_.Close();
 
   capture_.Stop();
   encoder_.Shutdown();

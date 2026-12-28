@@ -7,6 +7,7 @@
 
 #include "td/usbmux/usbmux_messages.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -22,7 +23,7 @@ enum class MuxStatus {
   Protocol,           // malformed/unexpected reply
   ResultBadDevice,    // Connect: DeviceID not connected (Number==2)
   ResultConnRefused,  // Connect: nothing listening on that device port (Number==3)
-  ResultError,        // Connect: other non-zero Result.Number
+  ResultError,        // Connect or Listen: other non-zero Result.Number
 };
 const char* to_string(MuxStatus s);
 
@@ -31,9 +32,9 @@ const char* to_string(MuxStatus s);
 class Tunnel {
  public:
   Tunnel() = default;
-  explicit Tunnel(std::int64_t sock) : sock_(sock) {}
+  explicit Tunnel(std::int64_t sock);  // takes over a connected socket and makes it non-blocking
   ~Tunnel();
-  Tunnel(Tunnel&& o) noexcept : sock_(o.sock_) { o.sock_ = -1; }
+  Tunnel(Tunnel&& o) noexcept : sock_(o.sock_), shut_down_(o.shut_down_.load()) { o.sock_ = -1; }
   Tunnel& operator=(Tunnel&& o) noexcept;
   Tunnel(const Tunnel&) = delete;
   Tunnel& operator=(const Tunnel&) = delete;
@@ -41,13 +42,16 @@ class Tunnel {
   bool valid() const { return sock_ >= 0; }
   bool SendAll(std::span<const std::uint8_t> data);      // sends everything or returns false
   std::int64_t Recv(std::span<std::uint8_t> buf);        // >0 bytes, 0 = peer closed, <0 = error
-  // Shut down both directions to wake a Recv/SendAll blocked on another thread (without closing the fd,
-  // which a bare close() does not reliably do on POSIX). Use this to cancel a blocked transfer.
+  // End both directions and release a Recv/SendAll waiting on another thread. The socket stays open, so
+  // that thread never touches a reused handle. Use this to cancel a blocked transfer.
   void Shutdown();
   void Close();
 
  private:
+  bool WaitReady(bool to_send) const;  // false once shut down
+
   std::int64_t sock_ = -1;
+  std::atomic<bool> shut_down_{false};
 };
 
 class UsbmuxClient {
@@ -60,6 +64,7 @@ class UsbmuxClient {
   // Open a Listen connection and return the first device attached by cable. Devices the
   // service only reaches over Wi-Fi sync ("Network") are skipped and do not
   // restart timeout_ms, which limits the whole wait. Negative waits without a limit.
+  // If the service refuses to Listen, its Result is returned at once: pause before trying again.
   MuxStatus WaitForDevice(int timeout_ms, AttachedDevice& out);
 
   // Open a FRESH connection and Connect to `device_port` on `device_id`. On Ok, `out` owns the raw

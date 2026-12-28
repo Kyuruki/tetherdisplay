@@ -71,7 +71,11 @@ int main(int argc, char** argv) {
   while (!g_stop.load()) {
     td::usbmux::UsbmuxClient mux;
     td::usbmux::AttachedDevice dev;
-    if (mux.WaitForDevice(5000, dev) != td::usbmux::MuxStatus::Ok) continue;  // poll for the iPad
+    if (auto st = mux.WaitForDevice(5000, dev); st != td::usbmux::MuxStatus::Ok) {  // poll for the iPad
+      // Anything but a timeout can come back at once; don't hammer the service.
+      if (st != td::usbmux::MuxStatus::Timeout) std::this_thread::sleep_for(std::chrono::seconds(1));
+      continue;
+    }
 
     td::usbmux::Tunnel tunnel;
     if (mux.Connect(dev.device_id, device_port, tunnel) != td::usbmux::MuxStatus::Ok) {

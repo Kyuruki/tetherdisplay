@@ -8,6 +8,7 @@
 #include "td/crypto/identity_store.hpp"
 #include "td/crypto/secure_channel.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -37,7 +38,7 @@ class SecureByteChannel : public core::IByteChannel {
   SecureChannel channel_;
   std::vector<std::uint8_t> rx_plain_;  // decrypted bytes not yet returned by Recv
   std::size_t rx_pos_ = 0;
-  bool broken_ = false;                 // latched on a decrypt failure — tamper is terminal
+  std::atomic<bool> broken_{false};     // latched on a decrypt failure (tamper is terminal); SendAll reads it too
 };
 
 }  // namespace td::crypto
