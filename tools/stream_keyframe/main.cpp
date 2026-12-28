@@ -10,17 +10,22 @@
 #include "td/capture/capture_source.hpp"
 #include "td/encode/encoder.hpp"
 #include "td/protocol/wire.hpp"
+#include "td/usbmux/cli_args.hpp"
 #include "td/usbmux/usbmux_client.hpp"
 #include "td/vdisplay/virtual_display.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <thread>
 
 int main(int argc, char** argv) {
-  const std::uint16_t device_port = (argc >= 2) ? static_cast<std::uint16_t>(std::atoi(argv[1])) : 2345;
+  const auto port_arg = (argc >= 2) ? td::usbmux::ParsePortArg(argv[1]) : std::uint16_t{2345};
+  if (!port_arg) {
+    std::fprintf(stderr, "usage: td_stream_keyframe [device_port 1-65535]\n");
+    return 64;
+  }
+  const std::uint16_t device_port = *port_arg;
 
   // 1. Bring up the virtual display.
   auto display = td::vdisplay::MakeParsecVirtualDisplay();

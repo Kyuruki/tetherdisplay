@@ -1,4 +1,5 @@
 // Portable unit tests for the usbmux header framing + port encoding.
+#include "td/usbmux/cli_args.hpp"
 #include "td/usbmux/usbmux_protocol.hpp"
 
 #include <gtest/gtest.h>
@@ -66,4 +67,12 @@ TEST(UsbmuxPort, BigEndianEncoding) {
   EXPECT_EQ(EncodePortBigEndian(2345), 0x2909);
   EXPECT_EQ(EncodePortBigEndian(0x1234), 0x3412);
   EXPECT_EQ(EncodePortBigEndian(80), 0x5000);
+}
+
+TEST(CliArgs, AcceptsOnlyWholeNumbersInRange) {
+  EXPECT_EQ(ParsePortArg("2345"), 2345);
+  EXPECT_EQ(ParsePortArg("1"), 1);
+  EXPECT_EQ(ParsePortArg("65535"), 65535);
+  for (const char* bad : {"", "0", "-1", "65536", "70000", "abc", "23x", " 2345", "4294967297"})
+    EXPECT_FALSE(ParsePortArg(bad).has_value()) << bad;
 }

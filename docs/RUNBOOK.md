@@ -208,7 +208,8 @@ It prints e.g. `Sent 65536 bytes, FNV-1a checksum = 0x????????`.
 ### 5. Troubleshooting
 
 - `WaitForDevice failed: Timeout` → Apple Mobile Device Service not running, or the iPad isn't
-  plugged in / trusted. Confirm the service (and `[VERIFY]` it listens on 27015).
+  plugged in / trusted. Confirm the service (and `[VERIFY]` it listens on 27015). An iPad reachable only
+  over Wi-Fi sync is ignored on purpose; connect the cable.
 - `Connect ... ResultConnRefused` → the iPad gate app isn't listening (launch it) or the port doesn't
   match (host arg vs `gatePort` in GateListener.swift, default 2345).
 - `Connect ... ResultBadDevice` → the DeviceID went away (replug); re-run.

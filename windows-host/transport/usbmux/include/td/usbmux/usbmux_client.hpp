@@ -57,7 +57,9 @@ class UsbmuxClient {
   explicit UsbmuxClient(std::string host = "127.0.0.1", std::uint16_t port = 27015)
       : host_(std::move(host)), port_(port) {}
 
-  // Open a Listen connection and return the first Attached device (blocks up to timeout_ms).
+  // Open a Listen connection and return the first device attached by cable. Devices the
+  // service only reaches over Wi-Fi sync ("Network") are skipped and do not
+  // restart timeout_ms, which limits the whole wait. Negative waits without a limit.
   MuxStatus WaitForDevice(int timeout_ms, AttachedDevice& out);
 
   // Open a FRESH connection and Connect to `device_port` on `device_id`. On Ok, `out` owns the raw

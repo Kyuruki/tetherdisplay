@@ -69,7 +69,7 @@ says nothing about the GPU, the display driver, the USB cable or the iPad; those
 | Job | Checks | Does not cover |
 |---|---|---|
 | `protocol-linux` | `make test` and `make loopback` for the wire protocol | Other modules' Makefiles, including the POSIX-only usbmux mock-daemon test |
-| `windows-host` | Debug build and CTest with VS 2022 | Targets that need the NVENC header or libsodium: `td_encode`, `td_encode_sandbox`, `td_crypto`, `crypto_test`, `td_stream_keyframe`, `td_stream`, `td_tray`. Sandboxes that do build are never run |
+| `windows-host` | Debug build and CTest with VS 2022 | Targets that need the NVENC header or libsodium: `td_encode`, `td_encode_sandbox`, `td_crypto`, `crypto_test`, `td_stream_keyframe`, `td_stream`, `td_tray`. Sandboxes that do build are never run against a device; only `td_usbmux_sandbox` is started, to check that it refuses bad arguments |
 | `ios-typecheck` | Swift type-check of the wire protocol, its XCTest source, the decoder, the Metal view and the M2 gate | `Security/` and `Session/` (they need swift-sodium, which the repo does not pin), `Shaders.metal`, running the XCTest cases, and linking, signing or installing an app |
 
 CMake skips the NVENC and libsodium targets with a status message, not an error, so they never show up as

@@ -42,6 +42,7 @@ Config& Clamp(Config& c) {
 }
 
 Config ParseConfig(std::string_view text) {
+  if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // UTF-8 BOM, as some editors save
   Config c;
   std::istringstream in{std::string(text)};
   std::string line;
@@ -55,7 +56,7 @@ Config ParseConfig(std::string_view text) {
     if (key == "device_port") {
       if (auto v = toU64(val); v && *v <= 65535) c.device_port = static_cast<std::uint16_t>(*v);
     } else if (key == "codec") {
-      c.use_hevc = (val != "h264");
+      c.use_hevc = (val != "h264" && val != "H264");
     } else if (key == "target_bitrate_kbps") {
       if (auto v = toU64(val)) c.target_bitrate_kbps = clampToU32(*v);
     } else if (key == "max_bitrate_kbps") {
