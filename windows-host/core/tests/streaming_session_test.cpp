@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -95,11 +96,14 @@ class FakeCapture : public capture::ICaptureSource {
 
 class FakeEncoder : public encode::IEncoder {
  public:
+  explicit FakeEncoder(std::chrono::milliseconds latency = std::chrono::milliseconds(0))
+      : latency_(latency) {}
   encode::EncodeStatus Initialize(void*, const encode::EncoderConfig&) override {
     return encode::EncodeStatus::Ok;
   }
   encode::EncodeStatus EncodeFrame(void*, std::uint64_t, bool force_idr,
                                    const encode::PacketCallback& cb) override {
+    if (latency_.count() > 0) std::this_thread::sleep_for(latency_);
     const std::uint8_t fake[4] = {0xDE, 0xAD, 0xBE, 0xEF};
     encode::EncodedPacket p;
     p.data = fake;
@@ -110,6 +114,9 @@ class FakeEncoder : public encode::IEncoder {
   }
   encode::EncodeStatus Flush(const encode::PacketCallback&) override { return encode::EncodeStatus::Ok; }
   void Shutdown() override {}
+
+ private:
+  std::chrono::milliseconds latency_;
 };
 
 // Parse every complete §5 message out of a byte buffer.
@@ -141,6 +148,55 @@ int countVideoFrames(const std::vector<proto::Message>& msgs) {
   int n = 0;
   for (auto& m : msgs) if (std::holds_alternative<proto::VideoFrame>(m)) ++n;
   return n;
+}
+
+// Runs a session on its own thread. The encoder is slow so that a frame is nearly always in flight
+// when a control message is handled.
+class LiveSession {
+ public:
+  LiveSession() : done_(std::async(std::launch::async, [this] { return session_.Run(); })) {}
+  ~LiveSession() { session_.Stop(); }  // done_'s destructor then waits for Run()
+
+  bool WaitForVideo(int frames) {
+    return WaitFor(ch, [&](const auto& msgs) { return countVideoFrames(msgs) >= frames; });
+  }
+  // True if Run() returned without anyone calling Stop() or closing the channel.
+  bool EndedByItself() { return done_.wait_for(std::chrono::seconds(3)) == std::future_status::ready; }
+  bool StillRunning() { return done_.wait_for(std::chrono::seconds(0)) != std::future_status::ready; }
+
+  FakeChannel ch;
+
+ private:
+  static encode::EncoderConfig Config() {
+    encode::EncoderConfig cfg;
+    cfg.width = 1280;
+    cfg.height = 720;
+    cfg.fps = 60;
+    return cfg;
+  }
+  FakeCapture cap_;
+  FakeEncoder enc_{std::chrono::milliseconds(15)};
+  core::StreamingSession session_{cap_, enc_, ch, Config(), capture::CaptureTarget{L"FAKE"}};
+  std::future<bool> done_;
+};
+
+std::vector<std::uint8_t> ClientHello(std::uint16_t version) {
+  return proto::encode(proto::Hello{version, proto::kMaskHEVC, 2360, 1640, 80000, 60, 0});
+}
+
+int countErrors(const std::vector<proto::Message>& msgs) {
+  int n = 0;
+  for (auto& m : msgs) if (std::holds_alternative<proto::ErrorMsg>(m)) ++n;
+  return n;
+}
+
+// Exactly one ERROR went out, it is VERSION_MISMATCH, and nothing was sent after it.
+void ExpectEndsWithVersionMismatch(const std::vector<proto::Message>& msgs) {
+  EXPECT_EQ(countErrors(msgs), 1);
+  ASSERT_FALSE(msgs.empty());
+  const auto* err = std::get_if<proto::ErrorMsg>(&msgs.back());
+  ASSERT_NE(err, nullptr) << "ERROR must be the last message sent";
+  EXPECT_EQ(err->code, proto::kErrVersionMismatch);
 }
 
 }  // namespace
@@ -222,4 +278,63 @@ TEST(StreamingSession, LiveLoopStreamsAndHandlesControl) {
   // this exercises the production Ctrl+C/disconnect shutdown path.
   session.Stop();
   runner.join();
+}
+
+// ---- PROTOCOL.md §4: a HELLO with another version gets ERROR VERSION_MISMATCH and the host stops ----
+
+TEST(StreamingSessionVersion, UnsupportedHelloSendsErrorAndStops) {
+  for (std::uint16_t v : {std::uint16_t{0}, std::uint16_t{2}, std::uint16_t{0xFFFF}}) {
+    SCOPED_TRACE(v);
+    LiveSession s;
+    s.ch.PushInbound(ClientHello(v));
+    ASSERT_TRUE(s.EndedByItself());
+    ExpectEndsWithVersionMismatch(ParseAll(s.ch.Sent()));
+  }
+}
+
+TEST(StreamingSessionVersion, UnsupportedHelloMidStreamSendsErrorAndStops) {
+  LiveSession s;
+  s.ch.PushInbound(ClientHello(1));
+  ASSERT_TRUE(s.WaitForVideo(3));
+  s.ch.PushInbound(ClientHello(2));
+  ASSERT_TRUE(s.EndedByItself());
+  ExpectEndsWithVersionMismatch(ParseAll(s.ch.Sent()));
+}
+
+TEST(StreamingSessionVersion, MessagesAfterUnsupportedHelloAreNotAnswered) {
+  LiveSession s;
+  auto bytes = ClientHello(2);
+  for (const auto& more : {ClientHello(2), proto::encode(proto::Ping{0x77}), ClientHello(1)})
+    bytes.insert(bytes.end(), more.begin(), more.end());
+  s.ch.PushInbound(bytes);
+  ASSERT_TRUE(s.EndedByItself());
+  const auto msgs = ParseAll(s.ch.Sent());
+  ExpectEndsWithVersionMismatch(msgs);
+  for (auto& m : msgs) EXPECT_FALSE(std::holds_alternative<proto::Pong>(m));
+}
+
+// The owner closes the channel when Run() returns; an immediate close can destroy an ERROR in transit.
+TEST(StreamingSessionVersion, ChannelOutlivesTheErrorSoThePeerCanReadIt) {
+  LiveSession s;
+  s.ch.PushInbound(ClientHello(2));
+  ASSERT_TRUE(WaitFor(s.ch, [](const auto& msgs) { return countErrors(msgs) == 1; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  EXPECT_TRUE(s.StillRunning());
+  EXPECT_TRUE(s.EndedByItself());
+}
+
+TEST(StreamingSessionVersion, SupportedAndRepeatedHelloKeepStreaming) {
+  LiveSession s;
+  s.ch.PushInbound(ClientHello(1));
+  ASSERT_TRUE(s.WaitForVideo(2));
+  s.ch.PushInbound(ClientHello(1));
+  s.ch.PushInbound(proto::encode(proto::Ping{0x55}));  // answered only after both HELLOs are handled
+  ASSERT_TRUE(WaitFor(s.ch, [](const auto& msgs) {
+    for (auto& m : msgs)
+      if (auto* p = std::get_if<proto::Pong>(&m)) if (p->token == 0x55) return true;
+    return false;
+  }));
+  ASSERT_TRUE(s.WaitForVideo(countVideoFrames(ParseAll(s.ch.Sent())) + 3));
+  EXPECT_TRUE(s.StillRunning());
+  EXPECT_EQ(countErrors(ParseAll(s.ch.Sent())), 0);
 }

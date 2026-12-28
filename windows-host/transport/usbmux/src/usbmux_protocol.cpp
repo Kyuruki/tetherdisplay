@@ -35,6 +35,7 @@ std::optional<MuxHeader> DecodeHeader(std::span<const std::uint8_t> bytes) {
   h.message = get_u32_le(bytes.data() + 8);
   h.tag = get_u32_le(bytes.data() + 12);
   if (h.length < kHeaderSize) return std::nullopt;  // length must at least cover the header
+  if (h.length - kHeaderSize > kMaxPlistSize) return std::nullopt;  // callers allocate this much
   return h;
 }
 

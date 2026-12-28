@@ -36,6 +36,18 @@ TEST(UsbmuxHeader, RejectsLengthBelowHeader) {
   EXPECT_FALSE(DecodeHeader(bytes));
 }
 
+TEST(UsbmuxHeader, RejectsAbsurdLength) {
+  // The client allocates `length - 16` bytes before any payload arrives, so a corrupt length must be
+  // refused here instead of turning a 16-byte header into a multi-GiB allocation.
+  for (std::uint32_t bad : {0xFFFFFFFFu, 0x40000000u, 16u + 1024u * 1024u + 1u}) {
+    EXPECT_FALSE(DecodeHeader(EncodeHeader(MuxHeader{bad, kVersionPlist, kMessagePlist, 1})))
+        << "length " << bad;
+  }
+  // The largest allowed packet still decodes.
+  EXPECT_TRUE(DecodeHeader(
+      EncodeHeader(MuxHeader{16u + 1024u * 1024u, kVersionPlist, kMessagePlist, 1})));
+}
+
 TEST(UsbmuxPacket, LengthCoversHeaderPlusPayload) {
   std::vector<std::uint8_t> payload{'h', 'e', 'l', 'l', 'o'};
   auto pkt = EncodePacket(/*tag=*/3, payload);

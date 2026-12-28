@@ -13,6 +13,9 @@
 namespace td::usbmux {
 
 inline constexpr std::size_t   kHeaderSize = 16;
+// Local sanity cap on an inbound plist (not a usbmux constant). The Result/Attached replies we read are
+// far smaller; this only stops a corrupt length from driving a multi-GiB allocation.
+inline constexpr std::size_t   kMaxPlistSize = 1024 * 1024;
 inline constexpr std::uint32_t kVersionPlist = 1;  // protocol version: 1 = plist (0 = legacy binary)
 inline constexpr std::uint32_t kMessagePlist = 8;  // message type: 8 = TYPE_PLIST
 
@@ -34,6 +37,7 @@ struct MuxHeader {
 };
 
 std::array<std::uint8_t, kHeaderSize> EncodeHeader(const MuxHeader& h);
+// nullopt if `bytes` is short or `length` is outside [kHeaderSize, kHeaderSize + kMaxPlistSize].
 std::optional<MuxHeader> DecodeHeader(std::span<const std::uint8_t> bytes);
 
 // Build a complete packet: header (length = 16 + payload, version=plist, message=plist, given tag)

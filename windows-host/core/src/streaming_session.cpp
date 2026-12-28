@@ -8,6 +8,9 @@
 
 namespace td::core {
 
+// How long a rejected peer gets to read the final ERROR before Run() returns.
+constexpr auto kFinalErrorGrace = std::chrono::milliseconds(500);
+
 proto::VideoFrame BuildVideoFrame(encode::Codec codec, bool is_keyframe, std::uint64_t pts_100ns,
                                   std::uint32_t seq, const std::uint8_t* data, std::size_t size) {
   proto::VideoFrame vf;
@@ -23,7 +26,21 @@ proto::VideoFrame BuildVideoFrame(encode::Codec codec, bool is_keyframe, std::ui
 void StreamingSession::Send(const proto::Message& msg) {
   auto bytes = proto::encode(msg);
   std::lock_guard<std::mutex> lock(send_mutex_);
+  if (!running_) return;  // stopped while waiting for the lock: nothing may follow a final ERROR
   if (!channel_.SendAll(bytes)) running_ = false;
+}
+
+void StreamingSession::SendErrorAndStop(std::uint16_t code, const char* reason) {
+  auto bytes = proto::encode(proto::ErrorMsg{code, reason});
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    running_ = false;
+    if (!channel_.SendAll(bytes)) return;
+  }
+  // The owner closes the channel once Run() returns, and Run() joins this thread. Closing a TCP socket
+  // with unread input resets it, which can discard the ERROR, so give the peer time to read it first.
+  // (Not a drain: a blocked Recv is not guaranteed to wake, and the session must stop.)
+  std::this_thread::sleep_for(kFinalErrorGrace);
 }
 
 void StreamingSession::OnFrame(const capture::CapturedFrame& f) {
@@ -63,7 +80,14 @@ void StreamingSession::ControlLoop() {
       }
       proto::WireError derr = proto::WireError::Ok;
       auto msg = proto::decode_message(*raw, derr);
-      if (!msg) continue;  // skip a single bad message; framing stayed in sync
+      if (!msg) {
+        // PROTOCOL.md §4: a HELLO with another version, at any point, gets a typed ERROR and we stop.
+        if (derr == proto::WireError::UnsupportedVersion && raw->type == proto::ctrl::kHello) {
+          SendErrorAndStop(proto::kErrVersionMismatch, "unsupported protocol version");
+          break;
+        }
+        continue;  // skip a single bad message; framing stayed in sync
+      }
       const ControlActions act = HandleControlMessage(*msg);
       if (act.force_idr) force_idr_ = true;
       if (act.send_pong) Send(proto::Pong{act.pong_token});
