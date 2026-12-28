@@ -66,7 +66,7 @@ std::wstring ConfigPath() {
 
 // Read the config via a wide path (so non-ASCII %APPDATA% works), then parse with the portable parser.
 td::core::Config LoadConfigWide(const std::wstring& path) {
-  std::ifstream f(path.c_str());  // MSVC accepts a wide path; portable ParseConfig does the rest
+  std::ifstream f(path.c_str(), std::ios::binary);  // MSVC accepts a wide path; portable ParseConfig does the rest
   if (!f) return td::core::Config{};
   std::stringstream ss;
   ss << f.rdbuf();
@@ -104,7 +104,11 @@ void StreamLoop(HWND hwnd) {
     SetStatus(hwnd, L"TetherDisplay — waiting for iPad…");
     td::usbmux::UsbmuxClient mux;
     td::usbmux::AttachedDevice dev;
-    if (mux.WaitForDevice(3000, dev) != td::usbmux::MuxStatus::Ok) continue;
+    if (auto st = mux.WaitForDevice(3000, dev); st != td::usbmux::MuxStatus::Ok) {
+      // Anything but a timeout can come back at once; don't hammer the service.
+      if (st != td::usbmux::MuxStatus::Timeout) std::this_thread::sleep_for(std::chrono::seconds(1));
+      continue;
+    }
     td::usbmux::Tunnel tunnel;
     if (mux.Connect(dev.device_id, cfg.device_port, tunnel) != td::usbmux::MuxStatus::Ok) {
       std::this_thread::sleep_for(std::chrono::seconds(1));

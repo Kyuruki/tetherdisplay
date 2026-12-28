@@ -31,6 +31,20 @@ std::uint32_t clampToU32(std::uint64_t v) {
       std::min<std::uint64_t>(v, std::numeric_limits<std::uint32_t>::max()));
 }
 
+// Notepad's "UTF-16" (once "Unicode") files. Every setting is plain ASCII, so any other character, which
+// can only matter in a comment, becomes '?'. Text without a UTF-16 byte order mark is returned as it is.
+std::string FromUtf16(std::string_view text) {
+  const bool little = text.starts_with("\xFF\xFE");
+  if (!little && !text.starts_with("\xFE\xFF")) return std::string(text);
+  std::string out;
+  for (std::size_t i = 2; i + 1 < text.size(); i += 2) {
+    const char lo = text[little ? i : i + 1];
+    const char hi = text[little ? i + 1 : i];
+    out += (hi == 0 && static_cast<unsigned char>(lo) < 0x80) ? lo : '?';
+  }
+  return out;
+}
+
 }  // namespace
 
 Config& Clamp(Config& c) {
@@ -44,7 +58,7 @@ Config& Clamp(Config& c) {
 Config ParseConfig(std::string_view text) {
   if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);  // UTF-8 BOM, as some editors save
   Config c;
-  std::istringstream in{std::string(text)};
+  std::istringstream in{FromUtf16(text)};
   std::string line;
   while (std::getline(in, line)) {
     const auto hash = line.find('#');
@@ -88,7 +102,7 @@ bool SaveConfig(const Config& c, const std::string& path) {
 }
 
 std::optional<Config> LoadConfig(const std::string& path) {
-  std::ifstream f(path);
+  std::ifstream f(path, std::ios::binary);  // text mode would end a UTF-16 file at any 0x1A byte
   if (!f) return std::nullopt;
   std::stringstream ss;
   ss << f.rdbuf();

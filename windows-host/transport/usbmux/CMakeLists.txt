@@ -11,7 +11,7 @@ if(WIN32)
   target_link_libraries(td_usbmux PUBLIC ws2_32)  # Winsock
 endif()
 
-# Unit + mock-daemon integration tests (the mock test is POSIX-only; framing/plist tests run anywhere).
+# Unit + mock-daemon integration tests. All of them run on Windows (Winsock) and POSIX alike.
 add_executable(usbmux_test
   tests/usbmux_protocol_test.cpp
   tests/usbmux_messages_test.cpp

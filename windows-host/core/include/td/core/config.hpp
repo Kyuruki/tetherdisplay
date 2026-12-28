@@ -27,7 +27,7 @@ struct Config {
 Config& Clamp(Config& c);
 
 // Parse from key=value text. Unknown keys are ignored; missing keys keep their default; the result is
-// clamped. Keys: device_port, codec(hevc|h264), target_bitrate_kbps, max_bitrate_kbps, fps.
+// clamped. UTF-8 and, with a byte order mark, UTF-16 are both read. Keys: device_port, codec(hevc|h264), target_bitrate_kbps, max_bitrate_kbps, fps.
 Config ParseConfig(std::string_view text);
 std::string SerializeConfig(const Config& c);
 

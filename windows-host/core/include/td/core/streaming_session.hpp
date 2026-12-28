@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace td::core {
 
@@ -39,8 +40,10 @@ class StreamingSession {
   void OnFrame(const capture::CapturedFrame& f);
   void ControlLoop();
   void Send(const proto::Message& msg);
+  void SendPong(std::uint64_t token);  // skipped if a stalled frame holds the channel
+  void SendLocked(std::unique_lock<std::timed_mutex> lock, const std::vector<std::uint8_t>& bytes);
   // Sends ERROR as the session's last message and ends the session, after a short wait for the peer to
-  // read it. Control thread only.
+  // read it. If a stalled frame holds the channel, ends the session without it. Control thread only.
   void SendErrorAndStop(std::uint16_t code, const char* reason);
 
   capture::ICaptureSource& capture_;
@@ -49,12 +52,13 @@ class StreamingSession {
   encode::EncoderConfig config_;
   capture::CaptureTarget target_;
 
-  std::mutex send_mutex_;                 // serialize writes (video frames + pongs)
+  std::timed_mutex send_mutex_;           // serialize writes (video frames + pongs)
   std::atomic<bool> running_{false};
   std::atomic<bool> force_idr_{true};     // the first frame is always a keyframe
   std::atomic<std::uint32_t> seq_{0};
   bool encoder_ready_ = false;            // touched only on the capture thread
   std::thread control_thread_;
+  std::atomic<bool> control_done_{false};
 };
 
 }  // namespace td::core

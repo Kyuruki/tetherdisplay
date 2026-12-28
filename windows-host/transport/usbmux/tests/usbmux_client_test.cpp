@@ -111,6 +111,12 @@ std::string AttachedPlist(int device_id, const std::string& connection_type) {
          "</dict></dict></plist>";
 }
 
+std::string ResultPlist(int number) {
+  return "<plist version=\"1.0\"><dict>"
+         "<key>MessageType</key><string>Result</string>"
+         "<key>Number</key><integer>" + std::to_string(number) + "</integer></dict></plist>";
+}
+
 test_sock_t AcceptWithStop(test_sock_t lfd, const std::atomic<bool>& stop) {
   while (!stop.load()) {
     fd_set rs;
@@ -339,6 +345,35 @@ TEST(UsbmuxClientMock, WaitForDeviceTimeLimitCoversSkippedEvents) {
   EXPECT_EQ(client.WaitForDevice(400, dev), MuxStatus::Timeout);
 }
 
+// The service answers Listen with a Result before any event. A refusal is final: no device will follow.
+TEST(UsbmuxClientMock, WaitForDeviceReturnsListenRefusalAtOnce) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    SendPkt(c, 1, ResultPlist(1));
+    char b;
+    recv(c, &b, 1, 0);  // hold the connection open until the client gives up
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  EXPECT_EQ(client.WaitForDevice(1000, dev), MuxStatus::ResultError);  // not Timeout
+}
+
+TEST(UsbmuxClientMock, WaitForDeviceKeepsWaitingAfterListenIsAccepted) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    SendPkt(c, 1, ResultPlist(0));
+    SendPkt(c, 1, AttachedPlist(4, "USB"));
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  ASSERT_EQ(client.WaitForDevice(2000, dev), MuxStatus::Ok);
+  EXPECT_EQ(dev.device_id, 4);
+}
+
 TEST(UsbmuxClientMock, WaitForDeviceReportsRecvFailedOnDisconnect) {
   SingleShotMock mock([](test_sock_t c) {
     std::string req;
@@ -384,4 +419,66 @@ TEST(UsbmuxClientMock, SingleShotMockStopsPromptlyWithNoClient) {
   auto done = std::async(std::launch::async, [&] { mock.Stop(); });
   ASSERT_EQ(done.wait_for(std::chrono::seconds(1)), std::future_status::ready)
       << "SingleShotMock::Stop() hung with no connecting client";
+}
+
+// Shutdown() is how a session gets a thread back that is blocked on the cable. Winsock's own shutdown()
+// does not wake one, so this has to be checked on real sockets.
+TEST(UsbmuxClientMock, TunnelShutdownReleasesABlockedTransfer) {
+  for (const bool sending : {true, false}) {
+    SCOPED_TRACE(sending ? "SendAll" : "Recv");
+    std::atomic<bool> release{false};
+    SingleShotMock mock([&](test_sock_t c) {  // accepts the tunnel, then neither reads nor writes
+      std::string req;
+      RecvPkt(c, req);
+      SendPkt(c, 2, ResultPlist(0));
+      while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    ASSERT_TRUE(mock.Start());
+    UsbmuxClient client("127.0.0.1", mock.port());
+    Tunnel tunnel;
+    ASSERT_EQ(client.Connect(7, 2345, tunnel), MuxStatus::Ok);
+
+    auto transfer = std::async(std::launch::async, [&] {
+      std::vector<std::uint8_t> buf(64 * 1024);
+      if (!sending) return tunnel.Recv(buf) > 0;
+      while (tunnel.SendAll(buf)) {}  // fills the socket buffers, then blocks
+      return false;
+    });
+    EXPECT_EQ(transfer.wait_for(std::chrono::milliseconds(500)), std::future_status::timeout);
+    tunnel.Shutdown();
+    EXPECT_EQ(transfer.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+        << "still blocked after Shutdown()";
+    release = true;  // the peer hangs up, which ends the transfer in any case
+    EXPECT_FALSE(transfer.get());
+  }
+}
+
+// Data larger than the socket buffers must arrive whole and in order from a peer that reads slowly.
+TEST(UsbmuxClientMock, TunnelSendsLargeDataWholeToASlowReader) {
+  std::vector<std::uint8_t> sent(8 * 1024 * 1024);
+  for (std::size_t i = 0; i < sent.size(); ++i) sent[i] = static_cast<std::uint8_t>(i * 31 + (i >> 12));
+  std::vector<std::uint8_t> got;
+  SingleShotMock mock([&](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    SendPkt(c, 2, ResultPlist(0));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));  // long enough for the sender to block
+    std::vector<char> buf(256 * 1024);
+    while (got.size() < sent.size()) {
+      const auto r = recv(c, buf.data(), static_cast<int>(buf.size()), 0);
+      if (r <= 0) return;
+      got.insert(got.end(), buf.begin(), buf.begin() + r);
+    }
+    const std::uint8_t ack = 1;
+    SendAllBytes(c, &ack, 1);
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  Tunnel tunnel;
+  ASSERT_EQ(client.Connect(7, 2345, tunnel), MuxStatus::Ok);
+  ASSERT_TRUE(tunnel.SendAll(sent));
+  std::uint8_t ack = 0;
+  ASSERT_EQ(tunnel.Recv(std::span<std::uint8_t>(&ack, 1)), 1);  // also waits for an idle peer
+  EXPECT_TRUE(got == sent);
+  EXPECT_EQ(tunnel.Recv(std::span<std::uint8_t>(&ack, 1)), 0) << "the peer hanging up reads as 0";
 }
