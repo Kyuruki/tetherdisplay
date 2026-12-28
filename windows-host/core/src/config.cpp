@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace td::core {
@@ -23,6 +24,11 @@ std::optional<std::uint64_t> toU64(const std::string& s) {
   auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
   if (ec != std::errc{} || p != s.data() + s.size()) return std::nullopt;
   return v;
+}
+
+std::uint32_t clampToU32(std::uint64_t v) {
+  return static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(v, std::numeric_limits<std::uint32_t>::max()));
 }
 
 }  // namespace
@@ -51,11 +57,11 @@ Config ParseConfig(std::string_view text) {
     } else if (key == "codec") {
       c.use_hevc = (val != "h264");
     } else if (key == "target_bitrate_kbps") {
-      if (auto v = toU64(val)) c.target_bitrate_kbps = static_cast<std::uint32_t>(*v);
+      if (auto v = toU64(val)) c.target_bitrate_kbps = clampToU32(*v);
     } else if (key == "max_bitrate_kbps") {
-      if (auto v = toU64(val)) c.max_bitrate_kbps = static_cast<std::uint32_t>(*v);
+      if (auto v = toU64(val)) c.max_bitrate_kbps = clampToU32(*v);
     } else if (key == "fps") {
-      if (auto v = toU64(val)) c.fps = static_cast<std::uint32_t>(*v);
+      if (auto v = toU64(val)) c.fps = clampToU32(*v);
     }
     // unknown keys ignored
   }

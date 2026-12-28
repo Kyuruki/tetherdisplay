@@ -25,9 +25,13 @@ proto::VideoFrame BuildVideoFrame(encode::Codec codec, bool is_keyframe, std::ui
 
 void StreamingSession::Send(const proto::Message& msg) {
   auto bytes = proto::encode(msg);
-  std::lock_guard<std::mutex> lock(send_mutex_);
-  if (!running_) return;  // stopped while waiting for the lock: nothing may follow a final ERROR
-  if (!channel_.SendAll(bytes)) running_ = false;
+  bool should_close = false;
+  {
+    std::lock_guard<std::mutex> lock(send_mutex_);
+    if (!running_) return;  // stopped while waiting for the lock: nothing may follow a final ERROR
+    if (!channel_.SendAll(bytes)) should_close = running_.exchange(false);
+  }
+  if (should_close) channel_.Close();
 }
 
 void StreamingSession::SendErrorAndStop(std::uint16_t code, const char* reason) {
@@ -49,7 +53,7 @@ void StreamingSession::OnFrame(const capture::CapturedFrame& f) {
     config_.width = f.width;
     config_.height = f.height;
     if (encoder_.Initialize(capture_.GetDevice(), config_) != encode::EncodeStatus::Ok) {
-      running_ = false;
+      if (running_.exchange(false)) channel_.Close();
       return;
     }
     encoder_ready_ = true;
@@ -111,12 +115,15 @@ bool StreamingSession::Run() {
                       static_cast<std::uint16_t>(config_.width),
                       static_cast<std::uint16_t>(config_.height), config_.target_bitrate_kbps,
                       static_cast<std::uint16_t>(config_.fps), 0});
+  if (!running_) return false;
 
   control_thread_ = std::thread([this] { ControlLoop(); });
 
-  if (capture_.Start(target_, [this](const capture::CapturedFrame& f) { OnFrame(f); }) !=
-      capture::CaptureStatus::Ok) {
-    running_ = false;
+  const bool started =
+      capture_.Start(target_, [this](const capture::CapturedFrame& f) { OnFrame(f); }) ==
+      capture::CaptureStatus::Ok;
+  if (!started) {
+    if (running_.exchange(false)) channel_.Close();
   }
 
   while (running_) std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -124,7 +131,7 @@ bool StreamingSession::Run() {
   capture_.Stop();
   encoder_.Shutdown();
   if (control_thread_.joinable()) control_thread_.join();
-  return true;
+  return started;
 }
 
 void StreamingSession::Stop() {

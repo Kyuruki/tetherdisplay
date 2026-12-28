@@ -1,21 +1,38 @@
 // Integration test: drive UsbmuxClient against an in-process MOCK usbmux daemon over real loopback
 // sockets. Validates the whole flow (Listen -> Attached, separate Connect -> Result{0} -> raw tunnel)
-// without any Apple software or device. POSIX-only (the live Windows path uses the real service + the
-// capture/encode sandboxes); the portable framing/plist tests cover both platforms.
+// and error reporting without any Apple software or device.
 #include "td/usbmux/usbmux_client.hpp"
 #include "td/usbmux/usbmux_messages.hpp"
 #include "td/usbmux/usbmux_protocol.hpp"
 
 #include <gtest/gtest.h>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+using test_sock_t = SOCKET;
+namespace {
+constexpr test_sock_t kTestBadSock = INVALID_SOCKET;
+int test_close(test_sock_t s) { return closesocket(s); }
+}  // namespace
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
+using test_sock_t = int;
+namespace {
+constexpr test_sock_t kTestBadSock = -1;
+int test_close(test_sock_t s) { return ::close(s); }
+}  // namespace
+#endif
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <functional>
+#include <future>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,25 +41,126 @@ using namespace td::usbmux;
 
 namespace {
 
+test_sock_t StartLoopbackListener(std::uint16_t& port_out) {
+  test_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == kTestBadSock) return kTestBadSock;
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+  sockaddr_in a{};
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a.sin_port = 0;  // ephemeral
+  if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+    test_close(fd);
+    return kTestBadSock;
+  }
+  socklen_t len = sizeof(a);
+  getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len);
+  port_out = ntohs(a.sin_port);
+  if (listen(fd, 4) != 0) {
+    test_close(fd);
+    return kTestBadSock;
+  }
+  return fd;
+}
+
+bool RecvPkt(test_sock_t fd, std::string& plist) {
+  std::uint8_t hb[kHeaderSize];
+  std::size_t got = 0;
+  while (got < kHeaderSize) {
+    auto r = recv(fd, reinterpret_cast<char*>(hb) + got, static_cast<int>(kHeaderSize - got), 0);
+    if (r <= 0) return false;
+    got += static_cast<std::size_t>(r);
+  }
+  auto h = DecodeHeader(hb);
+  if (!h) return false;
+  const std::size_t n = h->length - kHeaderSize;
+  plist.resize(n);
+  got = 0;
+  while (got < n) {
+    auto r = recv(fd, plist.data() + got, static_cast<int>(n - got), 0);
+    if (r <= 0) return false;
+    got += static_cast<std::size_t>(r);
+  }
+  return true;
+}
+
+void SendAllBytes(test_sock_t fd, const std::uint8_t* data, std::size_t size) {
+  std::size_t s = 0;
+  while (s < size) {
+    auto r = send(fd, reinterpret_cast<const char*>(data) + s, static_cast<int>(size - s), 0);
+    if (r <= 0) return;
+    s += static_cast<std::size_t>(r);
+  }
+}
+
+void SendPkt(test_sock_t fd, std::uint32_t tag, const std::string& plist) {
+  auto pkt = EncodePacket(
+      tag, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(plist.data()),
+                                         plist.size()));
+  SendAllBytes(fd, pkt.data(), pkt.size());
+}
+
+test_sock_t AcceptWithStop(test_sock_t lfd, const std::atomic<bool>& stop) {
+  while (!stop.load()) {
+    fd_set rs;
+    FD_ZERO(&rs);
+    FD_SET(lfd, &rs);
+    timeval tv{0, 25000};  // 25 ms poll so Stop() stays bounded without closing under accept()
+    const int r = select(static_cast<int>(lfd) + 1, &rs, nullptr, nullptr, &tv);
+    if (r < 0) return kTestBadSock;
+    if (r == 0) continue;
+    if (stop.load()) return kTestBadSock;
+    return accept(lfd, nullptr, nullptr);
+  }
+  return kTestBadSock;
+}
+
+// Single-connection loopback mock for exercising error responses cleanly.
+class SingleShotMock {
+ public:
+  explicit SingleShotMock(std::function<void(test_sock_t)> handler)
+      : handler_(std::move(handler)) {}
+  bool Start() {
+    stop_ = false;
+    listen_fd_ = StartLoopbackListener(port_);
+    if (listen_fd_ == kTestBadSock) return false;
+    const test_sock_t lfd = listen_fd_;
+    thread_ = std::thread([this, lfd] {
+      test_sock_t c = AcceptWithStop(lfd, stop_);
+      if (c != kTestBadSock) {
+        handler_(c);
+        test_close(c);
+      }
+    });
+    return true;
+  }
+  std::uint16_t port() const { return port_; }
+  void Stop() {
+    stop_ = true;
+    if (thread_.joinable()) thread_.join();
+    if (listen_fd_ != kTestBadSock) { test_close(listen_fd_); listen_fd_ = kTestBadSock; }
+  }
+  ~SingleShotMock() { Stop(); }
+
+ private:
+  std::function<void(test_sock_t)> handler_;
+  test_sock_t listen_fd_ = kTestBadSock;
+  std::atomic<bool> stop_{false};
+  std::uint16_t port_ = 0;
+  std::thread thread_;
+};
+
 // Minimal mock usbmuxd: serves one Listen connection (replies Attached), then one Connect connection
 // (replies Result{0}, then echoes raw bytes).
 class MockDaemon {
  public:
   bool Start() {
-    listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) return false;
-    int one = 1;
-    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = 0;  // ephemeral
-    if (bind(listen_fd_, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) return false;
-    socklen_t len = sizeof(a);
-    getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&a), &len);
-    port_ = ntohs(a.sin_port);
-    if (listen(listen_fd_, 4) != 0) return false;
-    thread_ = std::thread([this] { Run(); });
+    stop_ = false;
+    listen_fd_ = StartLoopbackListener(port_);
+    if (listen_fd_ == kTestBadSock) return false;
+    const test_sock_t lfd = listen_fd_;
+    thread_ = std::thread([this, lfd] { Run(lfd); });
     return true;
   }
 
@@ -50,8 +168,8 @@ class MockDaemon {
 
   void Stop() {
     stop_ = true;
-    if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }  // unblocks a pending accept()
     if (thread_.joinable()) thread_.join();
+    if (listen_fd_ != kTestBadSock) { test_close(listen_fd_); listen_fd_ = kTestBadSock; }
   }
 
   ~MockDaemon() { Stop(); }
@@ -60,43 +178,10 @@ class MockDaemon {
   const std::string& last_connect() const { return last_connect_; }
 
  private:
-  static bool RecvPkt(int fd, std::string& plist) {
-    std::uint8_t hb[kHeaderSize];
-    std::size_t got = 0;
-    while (got < kHeaderSize) {
-      auto r = recv(fd, reinterpret_cast<char*>(hb) + got, kHeaderSize - got, 0);
-      if (r <= 0) return false;
-      got += static_cast<std::size_t>(r);
-    }
-    auto h = DecodeHeader(hb);
-    if (!h) return false;
-    const std::size_t n = h->length - kHeaderSize;
-    plist.resize(n);
-    got = 0;
-    while (got < n) {
-      auto r = recv(fd, plist.data() + got, n - got, 0);
-      if (r <= 0) return false;
-      got += static_cast<std::size_t>(r);
-    }
-    return true;
-  }
-
-  static void SendPkt(int fd, std::uint32_t tag, const std::string& plist) {
-    auto pkt = EncodePacket(
-        tag, std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(plist.data()),
-                                           plist.size()));
-    std::size_t s = 0;
-    while (s < pkt.size()) {
-      auto r = send(fd, reinterpret_cast<char*>(pkt.data()) + s, pkt.size() - s, 0);
-      if (r <= 0) return;
-      s += static_cast<std::size_t>(r);
-    }
-  }
-
-  void Run() {
+  void Run(test_sock_t lfd) {
     // Connection 1: Listen -> Attached event.
-    int c1 = accept(listen_fd_, nullptr, nullptr);
-    if (c1 >= 0) {
+    test_sock_t c1 = AcceptWithStop(lfd, stop_);
+    if (c1 != kTestBadSock) {
       std::string req;
       RecvPkt(c1, req);
       const std::string attached =
@@ -108,11 +193,11 @@ class MockDaemon {
           "<key>SerialNumber</key><string>MOCKUDID123</string>"
           "</dict></dict></plist>";
       SendPkt(c1, 1, attached);
-      ::close(c1);  // client closes its side after reading Attached
+      test_close(c1);  // client closes its side after reading Attached
     }
     // Connection 2: Connect -> Result{0} -> raw echo.
-    int c2 = accept(listen_fd_, nullptr, nullptr);
-    if (c2 >= 0) {
+    test_sock_t c2 = AcceptWithStop(lfd, stop_);
+    if (c2 != kTestBadSock) {
       std::string req;
       RecvPkt(c2, req);
       last_connect_ = req;  // capture for the test to assert the Connect plist after join
@@ -125,18 +210,13 @@ class MockDaemon {
       for (;;) {
         auto r = recv(c2, buf, sizeof(buf), 0);
         if (r <= 0) break;  // client closed the tunnel
-        std::size_t s = 0;
-        while (static_cast<ssize_t>(s) < r) {
-          auto w = send(c2, buf + s, static_cast<std::size_t>(r) - s, 0);
-          if (w <= 0) break;
-          s += static_cast<std::size_t>(w);
-        }
+        SendAllBytes(c2, reinterpret_cast<const std::uint8_t*>(buf), static_cast<std::size_t>(r));
       }
-      ::close(c2);
+      test_close(c2);
     }
   }
 
-  int listen_fd_ = -1;
+  test_sock_t listen_fd_ = kTestBadSock;
   std::uint16_t port_ = 0;
   std::thread thread_;
   std::atomic<bool> stop_{false};
@@ -183,4 +263,49 @@ TEST(UsbmuxClientMock, FullListenConnectTunnelFlow) {
   EXPECT_NE(mock.last_connect().find("<key>PortNumber</key><integer>10505</integer>"), std::string::npos);
 }
 
-#endif  // !_WIN32
+TEST(UsbmuxClientMock, WaitForDeviceReportsRecvFailedOnDisconnect) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);  // read Listen, then close without replying
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  EXPECT_EQ(client.WaitForDevice(2000, dev), MuxStatus::RecvFailed);
+}
+
+TEST(UsbmuxClientMock, WaitForDeviceReportsProtocolOnMalformedHeader) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    const auto bad = EncodeHeader(MuxHeader{8, kVersionPlist, kMessagePlist, 1});
+    SendAllBytes(c, bad.data(), bad.size());
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  AttachedDevice dev;
+  EXPECT_EQ(client.WaitForDevice(2000, dev), MuxStatus::Protocol);
+}
+
+TEST(UsbmuxClientMock, ConnectReportsProtocolOnMalformedHeader) {
+  SingleShotMock mock([](test_sock_t c) {
+    std::string req;
+    RecvPkt(c, req);
+    const auto bad = EncodeHeader(MuxHeader{0xFFFFFFFFu, kVersionPlist, kMessagePlist, 2});
+    SendAllBytes(c, bad.data(), bad.size());
+  });
+  ASSERT_TRUE(mock.Start());
+  UsbmuxClient client("127.0.0.1", mock.port());
+  Tunnel tunnel;
+  EXPECT_EQ(client.Connect(7, 2345, tunnel), MuxStatus::Protocol);
+  EXPECT_FALSE(tunnel.valid());
+}
+
+TEST(UsbmuxClientMock, SingleShotMockStopsPromptlyWithNoClient) {
+  SingleShotMock mock([](test_sock_t) {});
+  ASSERT_TRUE(mock.Start());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // let worker enter accept()
+  auto done = std::async(std::launch::async, [&] { mock.Stop(); });
+  ASSERT_EQ(done.wait_for(std::chrono::seconds(1)), std::future_status::ready)
+      << "SingleShotMock::Stop() hung with no connecting client";
+}
