@@ -4,6 +4,7 @@
 #include "td/usbmux/usbmux_protocol.hpp"
 
 #include <charconv>
+#include <limits>
 
 namespace td::usbmux {
 namespace {
@@ -57,6 +58,14 @@ std::optional<std::string> value_after_key(std::string_view xml, std::string_vie
   return std::string(xml.substr(vstart, cpos - vstart));
 }
 
+// PlistGetInteger, but a value that does not fit in int is malformed rather than silently truncated.
+std::optional<int> PlistGetInt(std::string_view xml, std::string_view key) {
+  const auto n = PlistGetInteger(xml, key);
+  if (!n || *n < std::numeric_limits<int>::min() || *n > std::numeric_limits<int>::max())
+    return std::nullopt;
+  return static_cast<int>(*n);
+}
+
 }  // namespace
 
 std::string BuildListenPlist(std::string_view prog_name) {
@@ -98,17 +107,15 @@ std::string ParseMessageType(std::string_view xml) {
 }
 
 std::optional<int> ParseResultNumber(std::string_view xml) {
-  auto n = PlistGetInteger(xml, "Number");
-  if (!n) return std::nullopt;
-  return static_cast<int>(*n);
+  return PlistGetInt(xml, "Number");
 }
 
 std::optional<AttachedDevice> ParseAttached(std::string_view xml) {
   if (ParseMessageType(xml) != "Attached") return std::nullopt;
-  auto id = PlistGetInteger(xml, "DeviceID");
+  auto id = PlistGetInt(xml, "DeviceID");
   if (!id) return std::nullopt;
   AttachedDevice d;
-  d.device_id = static_cast<int>(*id);
+  d.device_id = *id;
   d.serial = PlistGetString(xml, "SerialNumber").value_or("");
   d.connection_type = PlistGetString(xml, "ConnectionType").value_or("");
   return d;

@@ -45,6 +45,20 @@ TEST(ParseResult, ExtractsNumber) {
             std::optional<int>(kResultConnRefused));
 }
 
+TEST(ParseResult, RejectsNumberOutsideIntRange) {
+  // 2^32 truncates to 0 (kResultOk): a corrupt reply must not read as a successful Connect.
+  for (const char* n : {"4294967296", "-4294967296", "2147483648", "-2147483649"}) {
+    const std::string xml = std::string("<dict><key>Number</key><integer>") + n + "</integer></dict>";
+    EXPECT_FALSE(ParseResultNumber(xml)) << n;
+  }
+}
+
+TEST(ParseAttached, RejectsDeviceIdOutsideIntRange) {
+  // 2^32 + 7 truncates to 7, which would name a different device.
+  EXPECT_FALSE(ParseAttached("<dict><key>MessageType</key><string>Attached</string>"
+                             "<key>DeviceID</key><integer>4294967303</integer></dict>"));
+}
+
 TEST(ParseAttached, ExtractsDeviceFields) {
   // Mirrors the real Attached event: DeviceID at the top, serial/type nested under Properties.
   std::string xml =
